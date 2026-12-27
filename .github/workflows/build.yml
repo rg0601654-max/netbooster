@@ -1,0 +1,260 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/rahul/netbooster
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.rahul.netbooster'
+            compileSdk 34
+            defaultConfig { applicationId 'com.rahul.netbooster'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { coreLibraryDesugaringEnabled true; sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies {
+            implementation 'com.wireguard.android:tunnel:1.0.20230706'
+            coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <application android:label="Net Booster" android:theme="@android:style/Theme.Material">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".DnsService" android:exported="false" android:permission="android.permission.BIND_VPN_SERVICE">
+                <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/rahul/netbooster/DnsService.java <<'EOF'
+          package com.rahul.netbooster;
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.os.ParcelFileDescriptor;
+          import android.system.OsConstants;
+          import java.io.*;
+          import java.net.*;
+          import java.util.Arrays;
+          import java.util.concurrent.*;
+
+          public class DnsService extends VpnService {
+            // 1 = ad blocker, 2-4 = fast, 5 = user choice
+            static String[] dns = {"94.140.14.14","1.1.1.1","8.8.8.8","9.9.9.9","208.67.222.222"};
+            static volatile boolean running;
+            static volatile long lastMs;
+            private Thread worker;
+
+            public int onStartCommand(Intent i, int f, int id) {
+              running = false;
+              try { if (worker != null) worker.join(500); } catch (InterruptedException e) {}
+              if (i == null || "stop".equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
+              running = true;
+              worker = new Thread(this::loop);
+              worker.start();
+              return START_NOT_STICKY;
+            }
+
+            private void loop() {
+              ExecutorService pool = Executors.newFixedThreadPool(8);
+              try (ParcelFileDescriptor fd = new Builder().setSession("Net Booster DNS")
+                    .addAddress("10.7.0.2", 32).addDnsServer("10.7.0.1").addRoute("10.7.0.1", 32)
+                    .allowFamily(OsConstants.AF_INET6).establish()) {
+                FileInputStream in = new FileInputStream(fd.getFileDescriptor());
+                FileOutputStream out = new FileOutputStream(fd.getFileDescriptor());
+                byte[] buf = new byte[32767];
+                while (running) {
+                  int n = in.read(buf);
+                  if (n <= 0) { Thread.sleep(10); continue; }
+                  int h = (buf[0] & 15) * 4;
+                  if ((buf[0] >> 4) != 4 || buf[9] != 17 || n < h + 20) continue;
+                  byte[] p = Arrays.copyOf(buf, n);
+                  pool.execute(() -> handle(p, h, out));
+                }
+              } catch (Exception e) { running = false; }
+              pool.shutdownNow();
+            }
+
+            private void handle(byte[] p, int h, OutputStream out) {
+              try (DatagramSocket s = new DatagramSocket()) {
+                protect(s);
+                long start = System.currentTimeMillis();
+                for (String d : dns) {
+                  try { s.send(new DatagramPacket(p, h + 8, p.length - h - 8, InetAddress.getByName(d), 53)); } catch (Exception e) {}
+                }
+                byte[] ad = null, fast = null;
+                s.setSoTimeout(2000);
+                try {
+                  while (ad == null) {
+                    DatagramPacket r = new DatagramPacket(new byte[4096], 4096);
+                    s.receive(r);
+                    byte[] a = Arrays.copyOf(r.getData(), r.getLength());
+                    if (r.getAddress().getHostAddress().equals(dns[0])) ad = a;
+                    else if (fast == null) { fast = a; s.setSoTimeout(300); }
+                  }
+                } catch (SocketTimeoutException e) {}
+                byte[] ans = (ad != null && blocked(ad)) || fast == null ? ad : fast;
+                if (ans == null) return;
+                lastMs = System.currentTimeMillis() - start;
+                byte[] o = new byte[h + 8 + ans.length];
+                System.arraycopy(p, 0, o, 0, h + 8);
+                System.arraycopy(ans, 0, o, h + 8, ans.length);
+                System.arraycopy(p, 12, o, 16, 4);
+                System.arraycopy(p, 16, o, 12, 4);
+                System.arraycopy(p, h, o, h + 2, 2);
+                System.arraycopy(p, h + 2, o, h, 2);
+                put(o, 2, o.length);
+                put(o, h + 4, ans.length + 8);
+                put(o, h + 6, 0);
+                put(o, 10, 0);
+                int sum = 0;
+                for (int k = 0; k < h; k += 2) sum += ((o[k] & 255) << 8) | (o[k + 1] & 255);
+                while ((sum >> 16) != 0) sum = (sum & 0xffff) + (sum >> 16);
+                put(o, 10, ~sum);
+                synchronized (out) { out.write(o); }
+              } catch (Exception e) {}
+            }
+
+            private static void put(byte[] b, int i, int v) { b[i] = (byte) (v >> 8); b[i + 1] = (byte) v; }
+
+            private static boolean blocked(byte[] a) {
+              int n = a.length;
+              return n > 16 && (a[6] != 0 || a[7] != 0) && a[n-1] == 0 && a[n-2] == 0 && a[n-3] == 0 && a[n-4] == 0;
+            }
+
+            public void onRevoke() { running = false; stopSelf(); }
+          }
+          EOF
+          cat > app/src/main/java/com/rahul/netbooster/MainActivity.java <<'EOF'
+          package com.rahul.netbooster;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.*;
+          import android.os.*;
+          import android.widget.*;
+          import com.wireguard.android.backend.*;
+          import com.wireguard.config.Config;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+            static GoBackend backend;
+            static final Tunnel tunnel = new Tunnel() {
+              public String getName() { return "rahul"; }
+              public void onStateChange(Tunnel.State s) {}
+            };
+            LinearLayout box;
+            EditText custom, conf;
+            TextView status;
+            Handler ui = new Handler(Looper.getMainLooper());
+            long last = TrafficStats.getTotalRxBytes();
+            boolean wantVpn;
+
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              if (backend == null) backend = new GoBackend(getApplicationContext());
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(40, 60, 40, 40);
+              status = new TextView(this);
+              status.setTextSize(20);
+              box.addView(status);
+              custom = field("Apna DNS (5th), jaise 8.8.4.4");
+              button("5 DNS chalu karo", () -> start(false));
+              conf = field("WireGuard VPN config yahan paste karo");
+              button("VPN chalu karo", () -> start(true));
+              button("Sab band karo", this::stopAll);
+              ScrollView sv = new ScrollView(this);
+              sv.addView(box);
+              setContentView(sv);
+              tick();
+            }
+
+            EditText field(String hint) {
+              EditText e = new EditText(this);
+              e.setHint(hint);
+              e.setMaxLines(6);
+              box.addView(e);
+              return e;
+            }
+
+            void button(String t, Runnable r) {
+              Button b = new Button(this);
+              b.setText(t);
+              b.setOnClickListener(v -> r.run());
+              box.addView(b);
+            }
+
+            void tick() {
+              long now = TrafficStats.getTotalRxBytes();
+              status.setText("Download: " + (now - last) / 1024 + " KB/s\nDNS time: " + DnsService.lastMs + " ms");
+              last = now;
+              ui.postDelayed(this::tick, 1000);
+            }
+
+            void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+            void start(boolean vpn) {
+              ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+              NetworkCapabilities c = cm.getNetworkCapabilities(cm.getActiveNetwork());
+              if (c == null || !c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) { toast("Wi-Fi band karo, mobile data chalu karo"); return; }
+              wantVpn = vpn;
+              Intent ask = VpnService.prepare(this);
+              if (ask != null) startActivityForResult(ask, 1); else run();
+            }
+
+            protected void onActivityResult(int q, int r, Intent d) { if (r == RESULT_OK) run(); }
+
+            void run() {
+              String mine = custom.getText().toString().trim();
+              if (mine.matches("[0-9.]{7,15}")) DnsService.dns[4] = mine;
+              if (!wantVpn) {
+                down();
+                startService(new Intent(this, DnsService.class));
+                return;
+              }
+              startService(new Intent(this, DnsService.class).setAction("stop"));
+              String text = conf.getText().toString().replaceAll("(?m)^DNS.*$", "DNS = " + DnsService.dns[0]);
+              new Thread(() -> {
+                try {
+                  backend.setState(tunnel, Tunnel.State.UP, Config.parse(new ByteArrayInputStream(text.getBytes())));
+                  ui.post(() -> toast("VPN chalu"));
+                } catch (Exception e) { ui.post(() -> toast("VPN error: " + e)); }
+              }).start();
+            }
+
+            void down() {
+              new Thread(() -> {
+                try { backend.setState(tunnel, Tunnel.State.DOWN, null); } catch (Exception e) {}
+              }).start();
+            }
+
+            void stopAll() {
+              down();
+              startService(new Intent(this, DnsService.class).setAction("stop"));
+              DnsService.lastMs = 0;
+            }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetBooster-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
